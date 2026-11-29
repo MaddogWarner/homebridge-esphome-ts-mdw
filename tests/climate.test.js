@@ -15,6 +15,7 @@ import {
   fanModeToRotationSpeed,
   rotationSpeedToFanMode,
 } from '../dist/accessories/ClimateAccessory.js';
+import { LinkedEntityAccessory, MOMENTARY_RESET_MS } from '../dist/accessories/LinkedEntityAccessory.js';
 
 // Use the installed client's real wire decoder: MockClient state factories
 // supply values explicitly and cannot reproduce omitted protobuf defaults.
@@ -362,5 +363,86 @@ describe('preset switches', () => {
     assert.equal(sw('boost'), undefined);
     assert.equal(sw('custom:Freeze Protection'), undefined);
     assert.ok(sw('eco'));
+  });
+});
+
+describe('linked entities', () => {
+  let switchCommands;
+  let buttonPresses;
+  let accessory;
+  let climate;
+  let platform;
+  const controllers = [];
+
+  const link = (entity) => {
+    const controller = new LinkedEntityAccessory(platform, accessory, entity);
+    controllers.push(controller);
+    return controller;
+  };
+  const sw = (subtype) => accessory.getServiceById(Service.Switch, subtype);
+
+  beforeEach(() => {
+    switchCommands = [];
+    buttonPresses = [];
+    accessory = makeAccessory();
+    platform = makePlatform([]);
+    const ref = platform.getDeviceRef();
+    ref.sendSwitchCommand = (objectId, state) => switchCommands.push({ objectId, state });
+    ref.sendButtonCommand = (objectId) => buttonPresses.push(objectId);
+    climate = new ClimateAccessory(platform, accessory, {}, { thermostat: true });
+  });
+
+  afterEach(() => {
+    climate.destroy();
+    for (const controller of controllers.splice(0)) {
+      controller.destroy();
+    }
+  });
+
+  it('adds a linked Switch per entity with the {type}-{object_id} subtype', () => {
+    link({ type: 'switch', objectId: 'beeper', name: 'Beeper' });
+    link({ type: 'button', objectId: 'display_toggle', name: 'Display' });
+    const primary = accessory.getService(Service.Thermostat);
+    for (const subtype of ['switch-beeper', 'button-display_toggle']) {
+      assert.ok(sw(subtype));
+      assert.ok(primary.linkedServices.includes(sw(subtype)));
+    }
+    assert.equal(sw('switch-beeper').getCharacteristic(Characteristic.ConfiguredName).value, 'Beeper');
+    // The climate entity's context is left alone.
+    assert.equal(accessory.context.entityObjectId, 'bedroom_ac');
+  });
+
+  it('drives a linked switch and follows its state', async () => {
+    const controller = link({ type: 'switch', objectId: 'beeper', name: 'Beeper' });
+    await set(sw('switch-beeper'), Characteristic.On, true);
+    assert.deepEqual(switchCommands, [{ objectId: 'beeper', state: true }]);
+    controller.handleStateUpdate({ state: false });
+    assert.equal(sw('switch-beeper').getCharacteristic(Characteristic.On).value, false);
+  });
+
+  it('presses a linked button and turns the switch off again', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    link({ type: 'button', objectId: 'display_toggle', name: 'Display' });
+    const on = () => sw('button-display_toggle').getCharacteristic(Characteristic.On);
+
+    await set(sw('button-display_toggle'), Characteristic.On, true);
+    assert.deepEqual(buttonPresses, ['display_toggle']);
+    assert.equal(on().value, true);
+    t.mock.timers.tick(MOMENTARY_RESET_MS);
+    assert.equal(on().value, false);
+
+    // Turning it off does not press the button.
+    await set(sw('button-display_toggle'), Characteristic.On, false);
+    assert.deepEqual(buttonPresses, ['display_toggle']);
+  });
+
+  it('clears the reset timer on destroy', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const controller = link({ type: 'button', objectId: 'swing_step', name: 'Swing step' });
+    await set(sw('button-swing_step'), Characteristic.On, true);
+    controller.destroy();
+    sw('button-swing_step').updateCharacteristic(Characteristic.On, true);
+    t.mock.timers.tick(MOMENTARY_RESET_MS);
+    assert.equal(sw('button-swing_step').getCharacteristic(Characteristic.On).value, true);
   });
 });
