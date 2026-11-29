@@ -136,6 +136,13 @@
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Custom preset names exactly as in the ESPHome YAML (e.g. Freeze Protection)."
+                  },
+                  "linked": {
+                    "title": "Linked Entities",
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "uniqueItems": true,
+                    "description": "objectIds of switch and button entities of this device to show on this climate accessory instead of as their own accessories (e.g. beeper, display_toggle). Buttons become switches that turn themselves off."
                   }
                 }
               }

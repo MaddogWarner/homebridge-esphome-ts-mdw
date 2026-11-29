@@ -232,7 +232,8 @@ By default a climate entity is a HeaterCooler with power, mode (Auto/Heat/Cool),
       "thermostat": true,
       "fan": true,
       "presets": ["boost", "eco", "sleep"],
-      "customPresets": ["Freeze Protection"]
+      "customPresets": ["Freeze Protection"],
+      "linked": ["beeper", "display_toggle"]
     }
   ]
 }
@@ -245,12 +246,24 @@ By default a climate entity is a HeaterCooler with power, mode (Auto/Heat/Cool),
 | `fan` | boolean | Add a linked Fanv2 for fan speed and swing. `RotationSpeed` maps to `fan_mode`: 0 % = auto, 1–33 % = low, 34–66 % = medium, 67–100 % = high. `SwingMode` maps to `swing_mode` off / vertical. Sliding to 0 % selects auto and never turns the unit off |
 | `presets` | string[] | Standard ESPHome presets to show as switches: `home`, `away`, `boost`, `comfort`, `eco`, `sleep`, `activity` |
 | `customPresets` | string[] | Custom preset names to show as switches, exactly as defined in the ESPHome YAML |
+| `linked` | string[] | `objectId`s of `switch` and `button` entities of the same device to show on this climate accessory. See [Linked entities](#linked-entities) |
 
 Preset switches are mutually exclusive: turning one on turns the others off, turning the active one off sets the preset back to `none`, and they follow preset changes made on the unit or its remote. Picking a preset while the unit is off powers it on in its last mode. List only presets your unit supports. Although `esphome-client` 2.0.0 exposes supported preset and fan-mode lists, this plugin uses explicit configuration to control which services appear in HomeKit.
 
 Turning the climate accessory on restores the last mode it ran in (Auto if it has never run). Changing the target temperature in HomeKit sends it to the device in every mode.
 
 The same options can also be written as an object keyed by `objectId` (`"climate": { "bedroom_ac": { "fan": true } }`).
+
+#### Linked entities
+
+Some units have related entities on the same ESPHome device, for example a `switch` for the beeper or IR-only functions as `button` entities (display toggle, louver step). `linked` shows them on the climate accessory instead of as separate accessories:
+
+- A `switch` becomes a Switch that follows the device state.
+- A `button` becomes a Switch that presses the button and turns itself off after about a second. Buttons on their own are exposed as StatelessProgrammableSwitch, which can only trigger automations and cannot be pressed from the Home app.
+- Other entity types are skipped with a warning, as is an `objectId` that the device does not have. Entities hidden with `entities.include` / `exclude` stay hidden.
+- Names come from ESPHome and can be changed in the Home app.
+
+> **Note:** a linked entity moves from its own accessory (or the device's Buttons accessory) to the climate accessory. Rooms, favourites and automations that used the old accessory need to be set up again. The indices of the remaining buttons do not change. Removing an entity from `linked` turns it back into its own accessory.
 
 ### Entity Filtering
 
