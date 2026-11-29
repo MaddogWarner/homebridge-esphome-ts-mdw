@@ -19,6 +19,12 @@ import {
 } from './config.js';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
 import { createAccessory, type ESPHomeEntityInfo } from './accessories/AccessoryFactory.js';
+import {
+  LinkedEntityAccessory,
+  isLinkedSubtype,
+  linkedSubtype,
+  type LinkedEntityInfo,
+} from './accessories/LinkedEntityAccessory.js';
 import type { BaseAccessory } from './accessories/BaseAccessory.js';
 
 export class ESPHomePlatform implements DynamicPlatformPlugin {
@@ -124,6 +130,82 @@ export class ESPHomePlatform implements DynamicPlatformPlugin {
     }
 
     return uuid;
+  }
+
+  /**
+   * Show switch and button entities on their climate entity's accessory (climate
+   * `linked` option). The climate accessory keeps its UUID and context; only
+   * services are added. The device does not register linked entities on their
+   * own, so a cached standalone accessory is pruned by reconcileDeviceAccessories.
+   * A linked button's old service in the Buttons accessory is removed here, since
+   * that accessory stays claimed while it has other buttons. With `prune`,
+   * services of entities that are no longer linked are removed as well.
+   */
+  linkClimateEntities(
+    device: DeviceRef & { config: DeviceConfig },
+    climate: ESPHomeEntityInfo,
+    linked: ReadonlyArray<ESPHomeEntityInfo & LinkedEntityInfo>,
+    prune: boolean,
+  ): void {
+    const host = device.config.host;
+    const uuid = this.api.hap.uuid.generate(`${host}-${climate.type}-${climate.objectId}`);
+    const accessory = this.cachedAccessories.find(a => a.UUID === uuid);
+    if (!accessory) {
+      if (linked.length > 0) {
+        throw new Error(`climate accessory ${climate.type}-${climate.objectId} is not registered`);
+      }
+      return;
+    }
+
+    const buttonsUuid = this.api.hap.uuid.generate(`${host}-buttons`);
+    const buttons = this.cachedAccessories.find(a => a.UUID === buttonsUuid);
+    let buttonsChanged = false;
+    const keep = new Set<string>();
+
+    for (const entity of linked) {
+      const subtype = linkedSubtype(entity);
+      keep.add(subtype);
+
+      const oldButton = buttons?.getServiceById(this.Service.StatelessProgrammableSwitch, subtype);
+      if (buttons && oldButton) {
+        buttons.removeService(oldButton);
+        buttonsChanged = true;
+      }
+      this.destroyController(`${buttonsUuid}-${subtype}`);
+
+      const controllerKey = `${uuid}-${subtype}`;
+      this.destroyController(controllerKey);
+      const controller = new LinkedEntityAccessory(this, accessory, entity);
+      this.accessoryControllers.set(controllerKey, controller);
+      device.registerAccessory(entity.key, controller);
+    }
+
+    let climateChanged = linked.length > 0;
+    if (prune) {
+      for (const service of [...accessory.services]) {
+        if (service.UUID === this.Service.Switch.UUID && isLinkedSubtype(service.subtype) && !keep.has(service.subtype as string)) {
+          this.destroyController(`${uuid}-${service.subtype as string}`);
+          accessory.removeService(service);
+          climateChanged = true;
+        }
+      }
+    }
+
+    const changed = [
+      ...(climateChanged ? [accessory] : []),
+      ...(buttons && buttonsChanged ? [buttons] : []),
+    ];
+    if (changed.length > 0) {
+      this.api.updatePlatformAccessories(changed);
+    }
+  }
+
+  private destroyController(key: string): void {
+    const controller = this.accessoryControllers.get(key);
+    if (controller) {
+      controller.destroy();
+      this.accessoryControllers.delete(key);
+    }
   }
 
   updateDeviceContext(
