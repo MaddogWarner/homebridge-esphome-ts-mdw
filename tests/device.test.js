@@ -672,3 +672,12 @@ describe('linked climate entities: object id collisions and config validation', 
     assert.doesNotThrow(() => run({ host: '10.0.0.5', climate: { ac: null, other: { linked: 'beeper' } } }, entities));
   });
 });
+
+describe('resolveClimateConfig', () => {
+  it('skips null entries in the array form of the climate config', async () => {
+    const { resolveClimateConfig } = await import('../dist/config.js');
+    const config = { host: '10.0.0.5', climate: [null, { objectId: 'ac', thermostat: true }] };
+    assert.deepEqual(resolveClimateConfig(config, 'ac'), { objectId: 'ac', thermostat: true });
+    assert.deepEqual(resolveClimateConfig({ host: '10.0.0.5', climate: [null] }, 'ac'), {});
+  });
+});
