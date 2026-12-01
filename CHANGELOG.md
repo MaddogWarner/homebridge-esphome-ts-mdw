@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Climate `linked` option: show switch and button entities of the same device (e.g. a beeper switch or IR buttons) on the climate accessory. Buttons become momentary switches that can be pressed from the Home app (#53).
+
 ### Security
 
 - Override minimatch to patched 11.x for development tooling, with file-discovery and restart-matching regression coverage.

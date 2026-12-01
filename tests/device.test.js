@@ -42,6 +42,10 @@ function makePlatform() {
     reconcileDeviceAccessories(host, claimedUuids) {
       this.reconciled.push({ host, claimedUuids: [...claimedUuids] });
     },
+    linked: [],
+    linkClimateEntities(device, climate, members, prune) {
+      this.linked.push({ climate: climate.objectId, members: members.map(e => e.objectId), prune });
+    },
     updateDeviceContext(host, info) {
       this.deviceContexts.push({ host, info });
     },
@@ -389,5 +393,282 @@ describe('per-device lifecycle', () => {
     device.destroy();
     t.mock.timers.tick(300_000);
     assert.equal(attempts, 1);
+  });
+});
+
+// Climate `linked` option: switch and button entities shown on the climate accessory.
+describe('linked climate entities', () => {
+  const acEntities = () => [
+    { key: 1, type: 'button', objectId: 'restart', name: 'Restart' },
+    { key: 2, type: 'button', objectId: 'display_toggle', name: 'Display' },
+    { key: 3, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+    { key: 4, type: 'button', objectId: 'swing_step', name: 'Swing step' },
+    { key: 5, type: 'climate', objectId: 'ac', name: 'AC' },
+    { key: 6, type: 'sensor', objectId: 'outdoor', name: 'Outdoor', deviceClass: 'temperature' },
+  ];
+  const linkedConfig = (linked, extra = {}) => ({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked }], ...extra });
+
+  function makeLinkedDevice(config) {
+    const warnings = [];
+    const log = { ...silentLog, warn: message => warnings.push(message) };
+    const platform = makePlatform();
+    const indices = new Map();
+    platform.registerEntityAccessory = function (_device, entity, _filter, buttonIndex) {
+      this.registered.push(entity);
+      indices.set(entity.objectId, buttonIndex);
+      return `uuid-${entity.objectId}`;
+    };
+    const client = makeClient();
+    const device = new ESPHomeDevice(platform, config, log, () => client);
+    device.connect();
+    return { device, client, platform, warnings, indices };
+  }
+
+  it('hands linked entities to their climate entity and keeps the other button indices', () => {
+    const { device, client, platform, indices } = makeLinkedDevice(linkedConfig(['display_toggle', 'beeper']));
+    client.emit('entities', acEntities());
+
+    assert.deepEqual(platform.registered.map(e => e.objectId), ['restart', 'swing_step', 'ac', 'outdoor']);
+    assert.equal(indices.get('restart'), 1);
+    // display_toggle keeps index 2, so swing_step stays on 3.
+    assert.equal(indices.get('swing_step'), 3);
+    assert.deepEqual(platform.linked, [{ climate: 'ac', members: ['display_toggle', 'beeper'], prune: true }]);
+    device.destroy();
+  });
+
+  it('accepts the object form of the climate config', () => {
+    const { device, client, platform } = makeLinkedDevice({ host: '10.0.0.5', climate: { ac: { linked: ['beeper'] } } });
+    client.emit('entities', acEntities());
+    assert.deepEqual(platform.linked[0].members, ['beeper']);
+    device.destroy();
+  });
+
+  it('lists climate entities without linked entities, so stale services can be pruned', () => {
+    const { device, client, platform } = makeLinkedDevice({ host: '10.0.0.5' });
+    client.emit('entities', acEntities());
+    assert.deepEqual(platform.linked, [{ climate: 'ac', members: [], prune: true }]);
+    assert.equal(platform.registered.length, 6);
+    device.destroy();
+  });
+
+  it('warns once about missing and unsupported linked entities', () => {
+    const { device, client, platform, warnings } = makeLinkedDevice(linkedConfig(['missing', 'outdoor', 'beeper']));
+    client.emit('entities', acEntities());
+    client.emit('entities', acEntities());
+
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0], /10\.0\.0\.5.*"missing".*not found/);
+    assert.match(warnings[1], /10\.0\.0\.5.*"outdoor".*sensor.*only switch and button/);
+    // The sensor keeps its own accessory.
+    assert.ok(platform.registered.some(e => e.objectId === 'outdoor'));
+    assert.deepEqual(platform.linked[0].members, ['beeper']);
+    device.destroy();
+  });
+
+  it('does not bring back an entity hidden by the entity filters', () => {
+    const { device, client, platform } = makeLinkedDevice(linkedConfig(['beeper'], { entities: { exclude: ['beeper'] } }));
+    client.emit('entities', acEntities());
+    // Not linked; the platform's own filter check then keeps it hidden.
+    assert.deepEqual(platform.linked[0].members, []);
+    device.destroy();
+  });
+
+  it('skips pruning when linking fails', () => {
+    const { device, client, platform, warnings } = makeLinkedDevice(linkedConfig(['beeper']));
+    const reconcile = platform.reconcileDeviceAccessories.bind(platform);
+    let prune;
+    platform.reconcileDeviceAccessories = (host, claimed, enabled) => {
+      prune = enabled;
+      reconcile(host, claimed);
+    };
+    platform.linkClimateEntities = () => {
+      throw new Error('link unavailable');
+    };
+    client.emit('entities', acEntities());
+    assert.equal(prune, false);
+    assert.match(warnings[0], /10\.0\.0\.5.*climate-ac.*link unavailable/);
+    device.destroy();
+  });
+});
+
+describe('linked climate entities on the platform', () => {
+  const host = '10.0.0.5';
+  const entities = () => [
+    { key: 1, type: 'button', objectId: 'restart', name: 'Restart' },
+    { key: 2, type: 'button', objectId: 'display_toggle', name: 'Display' },
+    { key: 3, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+    { key: 5, type: 'climate', objectId: 'ac', name: 'AC' },
+  ];
+
+  function setup(linked, extra = {}) {
+    const api = new HomebridgeAPI();
+    const removed = [];
+    api.unregisterPlatformAccessories = (_plugin, _platform, accessories) => removed.push(...accessories);
+    const platform = new ESPHomePlatform(silentLog, { platform: 'ESPHomeMDW' }, api);
+    const client = new MockClient();
+    client.connect = () => {};
+    client.populateEntities(mockEntityDiscovery({ switch: ['beeper'], button: ['restart', 'display_toggle'], climate: ['ac'] }));
+    const config = { host, climate: [{ objectId: 'ac', fan: true, linked }], ...extra };
+    const device = new ESPHomeDevice(platform, config, silentLog, () => client);
+    const find = seed => platform.cachedAccessories.find(a => a.UUID === api.hap.uuid.generate(`${host}-${seed}`));
+    return { api, platform, client, device, config, removed, find };
+  }
+
+  it('moves linked entities onto the climate accessory without touching its context', () => {
+    // First run without the option: standalone beeper, both buttons on the Buttons accessory.
+    const { platform, client, device, config, removed, find } = setup([]);
+    device.connect();
+    client.emit('entities', entities());
+    const buttons = find('buttons');
+    const standaloneBeeper = find('switch-beeper');
+    assert.ok(buttons.getServiceById(platform.Service.StatelessProgrammableSwitch, 'button-display_toggle'));
+    assert.ok(standaloneBeeper);
+
+    // Turn the option on and run the next pass.
+    config.climate[0].linked = ['beeper', 'display_toggle'];
+    client.emit('entities', entities());
+
+    const ac = find('climate-ac');
+    const beeper = ac.getServiceById(platform.Service.Switch, 'switch-beeper');
+    const display = ac.getServiceById(platform.Service.Switch, 'button-display_toggle');
+    assert.ok(beeper);
+    assert.ok(display);
+    assert.equal(ac.context.entityObjectId, 'ac');
+    assert.equal(ac.context.displayName, 'AC');
+    // The standalone accessory is pruned; the Buttons accessory keeps its other button.
+    assert.deepEqual(removed, [standaloneBeeper]);
+    assert.equal(buttons.getServiceById(platform.Service.StatelessProgrammableSwitch, 'button-display_toggle'), undefined);
+    assert.ok(buttons.getServiceById(platform.Service.StatelessProgrammableSwitch, 'button-restart'));
+    assert.equal(buttons.getServiceById(platform.Service.StatelessProgrammableSwitch, 'button-restart')
+      .getCharacteristic(platform.Characteristic.ServiceLabelIndex).value, 1);
+    device.destroy();
+  });
+
+  it('routes linked state to the linked service and climate state to the climate service', () => {
+    const { platform, client, device, find } = setup(['beeper']);
+    device.connect();
+    client.emit('entities', entities());
+    const ac = find('climate-ac');
+    const on = () => ac.getServiceById(platform.Service.Switch, 'switch-beeper').getCharacteristic(platform.Characteristic.On).value;
+
+    client.emit('switch', { key: 3, state: true });
+    assert.equal(on(), true);
+    client.emit('climate', { key: 5, mode: 'cool', currentTemperature: 24, targetTemperature: 22 });
+    assert.equal(on(), true);
+    assert.equal(ac.getService(platform.Service.HeaterCooler)
+      .getCharacteristic(platform.Characteristic.CoolingThresholdTemperature).value, 22);
+    client.emit('switch', { key: 3, state: false });
+    assert.equal(on(), false);
+    device.destroy();
+  });
+
+  it('sends switch, button and climate commands to the right entities', async () => {
+    const { platform, client, device, find } = setup(['beeper', 'display_toggle']);
+    device.connect();
+    client.emit('entities', entities());
+    const ac = find('climate-ac');
+
+    await ac.getServiceById(platform.Service.Switch, 'switch-beeper')
+      .getCharacteristic(platform.Characteristic.On).handleSetRequest(true);
+    await ac.getServiceById(platform.Service.Switch, 'button-display_toggle')
+      .getCharacteristic(platform.Characteristic.On).handleSetRequest(true);
+    await ac.getService(platform.Service.HeaterCooler)
+      .getCharacteristic(platform.Characteristic.Active).handleSetRequest(0);
+
+    assert.deepEqual(client.commands.map(c => c.id), ['switch-beeper', 'button-display_toggle', 'climate-ac']);
+    device.destroy();
+  });
+
+  it('keeps an excluded entity hidden', () => {
+    const { platform, client, device, find } = setup(['beeper'], { entities: { exclude: ['beeper'] } });
+    device.connect();
+    client.emit('entities', entities());
+    assert.equal(find('climate-ac').getServiceById(platform.Service.Switch, 'switch-beeper'), undefined);
+    assert.equal(find('switch-beeper'), undefined);
+    device.destroy();
+  });
+
+  it('removes the service of an entity that is no longer linked', () => {
+    const { platform, client, device, config, find } = setup(['beeper', 'display_toggle']);
+    device.connect();
+    client.emit('entities', entities());
+    config.climate[0].linked = ['display_toggle'];
+    client.emit('entities', entities());
+
+    const ac = find('climate-ac');
+    assert.equal(ac.getServiceById(platform.Service.Switch, 'switch-beeper'), undefined);
+    assert.ok(ac.getServiceById(platform.Service.Switch, 'button-display_toggle'));
+    // The beeper is its own accessory again.
+    assert.ok(find('switch-beeper'));
+    device.destroy();
+  });
+});
+
+describe('linked climate entities: object id collisions and config validation', () => {
+  function run(config, entities) {
+    const warnings = [];
+    const log = { ...silentLog, warn: message => warnings.push(message) };
+    const platform = makePlatform();
+    const client = makeClient();
+    const device = new ESPHomeDevice(platform, config, log, () => client);
+    device.connect();
+    client.emit('entities', entities);
+    device.destroy();
+    return { platform, warnings };
+  }
+
+  it('links the switch even when a sensor shares its object id', () => {
+    const { platform, warnings } = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked: ['power'] }] }, [
+      { key: 1, type: 'switch', objectId: 'power', name: 'Power' },
+      { key: 2, type: 'sensor', objectId: 'power', name: 'Power', deviceClass: 'power' },
+      { key: 3, type: 'climate', objectId: 'ac', name: 'AC' },
+    ]);
+    assert.deepEqual(platform.linked, [{ climate: 'ac', members: ['power'], prune: true }]);
+    assert.deepEqual(platform.registered.map(e => `${e.type}-${e.objectId}`), ['sensor-power', 'climate-ac']);
+    assert.equal(warnings.length, 0);
+  });
+
+  it('finds the climate entity when another type shares its object id', () => {
+    const { platform } = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked: ['beeper'] }] }, [
+      { key: 1, type: 'climate', objectId: 'ac', name: 'AC' },
+      { key: 2, type: 'switch', objectId: 'ac', name: 'AC power' },
+      { key: 3, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+    ]);
+    assert.deepEqual(platform.linked, [{ climate: 'ac', members: ['beeper'], prune: true }]);
+    assert.ok(platform.registered.some(e => e.type === 'switch' && e.objectId === 'ac'));
+  });
+
+  it('links both a switch and a button that share an object id', () => {
+    const { platform } = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked: ['light'] }] }, [
+      { key: 1, type: 'switch', objectId: 'light', name: 'Light' },
+      { key: 2, type: 'button', objectId: 'light', name: 'Light' },
+      { key: 3, type: 'climate', objectId: 'ac', name: 'AC' },
+    ]);
+    assert.deepEqual(platform.linked[0].members, ['light', 'light']);
+    assert.deepEqual(platform.registered.map(e => e.type), ['climate']);
+  });
+
+  for (const [label, linked] of [['a string', 'beeper'], ['a number', 42], ['non-string items', [42, null, { id: 'beeper' }, 'beeper']]]) {
+    it(`ignores invalid linked values: ${label}`, () => {
+      const entities = [
+        { key: 1, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+        { key: 2, type: 'switch', objectId: 'b', name: 'B' },
+        { key: 3, type: 'climate', objectId: 'ac', name: 'AC' },
+      ];
+      let result;
+      assert.doesNotThrow(() => {
+        result = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked }] }, entities);
+      });
+      const expected = Array.isArray(linked) ? ['beeper'] : [];
+      assert.deepEqual(result.platform.linked, [{ climate: 'ac', members: expected, prune: true }]);
+    });
+  }
+
+  it('ignores invalid entries in the object form of the climate config', () => {
+    const entities = [
+      { key: 1, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+      { key: 2, type: 'climate', objectId: 'ac', name: 'AC' },
+    ];
+    assert.doesNotThrow(() => run({ host: '10.0.0.5', climate: { ac: null, other: { linked: 'beeper' } } }, entities));
   });
 });

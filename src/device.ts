@@ -2,7 +2,15 @@ import { EspHomeClient, entityId, type CommandFor, type DeviceInfo, type ENTITY_
 import type { Entity } from 'esphome-client';
 import type { Logger } from 'homebridge';
 import type { ESPHomePlatform } from './platform.js';
-import { isStatelessSwitch, type DeviceConfig, type EntityFilter, resolveEntityFilter } from './config.js';
+import {
+  entityPassesFilter,
+  isStatelessSwitch,
+  resolveEntityFilter,
+  resolveLinkedEntities,
+  type DeviceConfig,
+  type EntityFilter,
+} from './config.js';
+import type { LinkedEntityInfo } from './accessories/LinkedEntityAccessory.js';
 import type { BaseAccessory } from './accessories/BaseAccessory.js';
 import { DEFAULT_PORT, DEFAULT_RECONNECT_INTERVAL, MAX_RECONNECT_INTERVAL, MAX_ENTITIES_PER_DEVICE } from './settings.js';
 
@@ -48,6 +56,8 @@ export class ESPHomeDevice implements DeviceRef {
   // connect() runs again on every reconnect, so without disposing these the
   // listener set grows once per attempt.
   private subscriptions: Disposable[] = [];
+  // Problems with the climate `linked` option are reported once per device, not on every reconnect.
+  private readonly linkWarnings = new Set<string>();
 
   constructor(
     private readonly platform: ESPHomePlatform,
@@ -111,10 +121,17 @@ export class ESPHomeDevice implements DeviceRef {
         this.log.warn(`Device ${this.config.host}: skipping ${entities.length - MAX_ENTITIES_PER_DEVICE} entities `
           + `above the per-device limit of ${MAX_ENTITIES_PER_DEVICE}`);
       }
+      const pass = entities.slice(0, MAX_ENTITIES_PER_DEVICE);
+      const linked = this.resolveLinked(pass);
       let buttonIndex = 0;
-      for (const entity of entities.slice(0, MAX_ENTITIES_PER_DEVICE)) {
+      for (const entity of pass) {
+        // Linked entities still use up their button index, so the indices of the
+        // remaining buttons (and automations bound to them) do not shift.
         if (entity.type === 'button' || (entity.type === 'switch' && isStatelessSwitch(entity.objectId, this.config))) {
           buttonIndex++;
+        }
+        if (linked.linkedKeys.has(entity.key)) {
+          continue;
         }
         try {
           const uuid = this.platform.registerEntityAccessory(this, entity, this.entityFilter, buttonIndex);
@@ -124,6 +141,17 @@ export class ESPHomeDevice implements DeviceRef {
         } catch (error) {
           registrationFailed = true;
           this.log.warn(`Device ${this.config.host}: could not register ${entity.type}-${entity.objectId}: `
+            + `${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      // Linked entities go on their climate accessory once it is registered.
+      const complete = !registrationFailed && !truncated;
+      for (const [climate, members] of linked.byClimate) {
+        try {
+          this.platform.linkClimateEntities(this, climate, members, complete);
+        } catch (error) {
+          registrationFailed = true;
+          this.log.warn(`Device ${this.config.host}: could not link entities to ${climate.type}-${climate.objectId}: `
             + `${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -156,6 +184,73 @@ export class ESPHomeDevice implements DeviceRef {
         this.scheduleReconnect();
       }
     });
+  }
+
+  /**
+   * Resolves the climate `linked` option against this pass: which entities are
+   * shown on which climate entity. Every registered climate entity is listed, so
+   * the platform can also drop services of entities that are no longer linked.
+   */
+  private resolveLinked(pass: Entity[]): {
+    linkedKeys: Set<number>;
+    byClimate: Map<Entity, Array<Entity & LinkedEntityInfo>>;
+  } {
+    const linkedKeys = new Set<number>();
+    const byClimate = new Map<Entity, Array<Entity & LinkedEntityInfo>>();
+    // Object ids are only unique within an entity type (switch.power and
+    // sensor.power can coexist), so each lookup is limited to the types it needs.
+    const climates = new Map<string, Entity>();
+    const linkable = new Map<string, Entity[]>();
+    const otherTypes = new Map<string, string>();
+
+    for (const entity of pass) {
+      if (entity.type === 'climate') {
+        if (entityPassesFilter(entity.objectId, this.entityFilter)) {
+          climates.set(entity.objectId, entity);
+          byClimate.set(entity, []);
+        }
+      } else if (entity.type === 'switch' || entity.type === 'button') {
+        linkable.set(entity.objectId, [...(linkable.get(entity.objectId) ?? []), entity]);
+      } else {
+        otherTypes.set(entity.objectId, entity.type);
+      }
+    }
+
+    for (const [objectId, climateObjectId] of resolveLinkedEntities(this.config)) {
+      const climate = climates.get(climateObjectId);
+      if (!climate) {
+        continue;
+      }
+      const matches = linkable.get(objectId);
+      if (!matches) {
+        const otherType = otherTypes.get(objectId);
+        this.warnLink(otherType === undefined
+          ? `linked entity "${objectId}" of climate ${climateObjectId} was not found on the device`
+          : `linked entity "${objectId}" of climate ${climateObjectId} is a ${otherType}; `
+            + 'only switch and button entities can be linked');
+        continue;
+      }
+      // An entity hidden through the entity filters stays hidden.
+      if (!entityPassesFilter(objectId, this.entityFilter)) {
+        this.log.debug(`Linked entity ${objectId} filtered out.`);
+        continue;
+      }
+      // A switch and a button may share an object id; both are linked, and their
+      // subtypes ("switch-x" / "button-x") do not clash.
+      for (const entity of matches) {
+        linkedKeys.add(entity.key);
+        byClimate.get(climate)?.push(entity as Entity & LinkedEntityInfo);
+      }
+    }
+
+    return { linkedKeys, byClimate };
+  }
+
+  private warnLink(message: string): void {
+    if (!this.linkWarnings.has(message)) {
+      this.linkWarnings.add(message);
+      this.log.warn(`Device ${this.config.host}: ${message}`);
+    }
   }
 
   registerAccessory(entityKey: number, acc: BaseAccessory): void {

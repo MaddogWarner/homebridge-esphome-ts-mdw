@@ -14,6 +14,11 @@ export interface ClimateEntityConfig {
   presets?: string[];
   /** Custom presets to expose as switches, e.g. ["Freeze Protection"]. */
   customPresets?: string[];
+  /**
+   * Object ids of switch and button entities of the same device to show on this
+   * climate accessory instead of as their own accessories, e.g. ["beeper", "display_toggle"].
+   */
+  linked?: string[];
 }
 
 export interface DeviceConfig {
@@ -68,4 +73,33 @@ export function resolveClimateConfig(config: DeviceConfig, objectId: string): Cl
     return climate.find(c => c.objectId === objectId) ?? {};
   }
   return climate?.[objectId] ?? {};
+}
+
+/**
+ * Linked entity object id -> object id of the climate entity it is shown on. An
+ * entity listed under more than one climate entity stays with the first one.
+ */
+export function resolveLinkedEntities(config: DeviceConfig): Map<string, string> {
+  const owners = new Map<string, string>();
+  const climate = config.climate;
+  const entries: Array<[string, ClimateEntityConfig | undefined]> = Array.isArray(climate)
+    ? climate.filter(c => typeof c?.objectId === 'string').map(c => [c.objectId as string, c])
+    : Object.entries(climate ?? {});
+  for (const [climateObjectId, options] of entries) {
+    // A hand-edited config.json can hold anything here; only a list of strings counts.
+    const linked: unknown = options?.linked;
+    if (!Array.isArray(linked)) {
+      continue;
+    }
+    for (const objectId of linked) {
+      if (typeof objectId !== 'string') {
+        continue;
+      }
+      const id = objectId.trim();
+      if (id !== '' && id !== climateObjectId && !owners.has(id)) {
+        owners.set(id, climateObjectId);
+      }
+    }
+  }
+  return owners;
 }
