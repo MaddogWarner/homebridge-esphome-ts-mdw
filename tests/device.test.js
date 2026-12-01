@@ -603,3 +603,72 @@ describe('linked climate entities on the platform', () => {
     device.destroy();
   });
 });
+
+describe('linked climate entities: object id collisions and config validation', () => {
+  function run(config, entities) {
+    const warnings = [];
+    const log = { ...silentLog, warn: message => warnings.push(message) };
+    const platform = makePlatform();
+    const client = makeClient();
+    const device = new ESPHomeDevice(platform, config, log, () => client);
+    device.connect();
+    client.emit('entities', entities);
+    device.destroy();
+    return { platform, warnings };
+  }
+
+  it('links the switch even when a sensor shares its object id', () => {
+    const { platform, warnings } = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked: ['power'] }] }, [
+      { key: 1, type: 'switch', objectId: 'power', name: 'Power' },
+      { key: 2, type: 'sensor', objectId: 'power', name: 'Power', deviceClass: 'power' },
+      { key: 3, type: 'climate', objectId: 'ac', name: 'AC' },
+    ]);
+    assert.deepEqual(platform.linked, [{ climate: 'ac', members: ['power'], prune: true }]);
+    assert.deepEqual(platform.registered.map(e => `${e.type}-${e.objectId}`), ['sensor-power', 'climate-ac']);
+    assert.equal(warnings.length, 0);
+  });
+
+  it('finds the climate entity when another type shares its object id', () => {
+    const { platform } = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked: ['beeper'] }] }, [
+      { key: 1, type: 'climate', objectId: 'ac', name: 'AC' },
+      { key: 2, type: 'switch', objectId: 'ac', name: 'AC power' },
+      { key: 3, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+    ]);
+    assert.deepEqual(platform.linked, [{ climate: 'ac', members: ['beeper'], prune: true }]);
+    assert.ok(platform.registered.some(e => e.type === 'switch' && e.objectId === 'ac'));
+  });
+
+  it('links both a switch and a button that share an object id', () => {
+    const { platform } = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked: ['light'] }] }, [
+      { key: 1, type: 'switch', objectId: 'light', name: 'Light' },
+      { key: 2, type: 'button', objectId: 'light', name: 'Light' },
+      { key: 3, type: 'climate', objectId: 'ac', name: 'AC' },
+    ]);
+    assert.deepEqual(platform.linked[0].members, ['light', 'light']);
+    assert.deepEqual(platform.registered.map(e => e.type), ['climate']);
+  });
+
+  for (const [label, linked] of [['a string', 'beeper'], ['a number', 42], ['non-string items', [42, null, { id: 'beeper' }, 'beeper']]]) {
+    it(`ignores invalid linked values: ${label}`, () => {
+      const entities = [
+        { key: 1, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+        { key: 2, type: 'switch', objectId: 'b', name: 'B' },
+        { key: 3, type: 'climate', objectId: 'ac', name: 'AC' },
+      ];
+      let result;
+      assert.doesNotThrow(() => {
+        result = run({ host: '10.0.0.5', climate: [{ objectId: 'ac', linked }] }, entities);
+      });
+      const expected = Array.isArray(linked) ? ['beeper'] : [];
+      assert.deepEqual(result.platform.linked, [{ climate: 'ac', members: expected, prune: true }]);
+    });
+  }
+
+  it('ignores invalid entries in the object form of the climate config', () => {
+    const entities = [
+      { key: 1, type: 'switch', objectId: 'beeper', name: 'Beeper' },
+      { key: 2, type: 'climate', objectId: 'ac', name: 'AC' },
+    ];
+    assert.doesNotThrow(() => run({ host: '10.0.0.5', climate: { ac: null, other: { linked: 'beeper' } } }, entities));
+  });
+});
