@@ -70,7 +70,7 @@ export function isStatelessSwitch(objectId: string, config: DeviceConfig): boole
 export function resolveClimateConfig(config: DeviceConfig, objectId: string): ClimateEntityConfig {
   const climate = config.climate;
   if (Array.isArray(climate)) {
-    return climate.find(c => c.objectId === objectId) ?? {};
+    return climate.find(c => c?.objectId === objectId) ?? {};
   }
   return climate?.[objectId] ?? {};
 }

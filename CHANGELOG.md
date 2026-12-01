@@ -5,11 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-01
 
 ### Added
 
 - Climate `linked` option: show switch and button entities of the same device (e.g. a beeper switch or IR buttons) on the climate accessory. Buttons become momentary switches that can be pressed from the Home app (#53).
+
+### Fixed
+
+- A `null` entry in the array form of the `climate` config no longer stops the climate entity from registering.
 
 ### Security
 
