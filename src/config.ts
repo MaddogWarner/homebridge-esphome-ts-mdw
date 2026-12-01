@@ -82,11 +82,19 @@ export function resolveClimateConfig(config: DeviceConfig, objectId: string): Cl
 export function resolveLinkedEntities(config: DeviceConfig): Map<string, string> {
   const owners = new Map<string, string>();
   const climate = config.climate;
-  const entries: Array<[string, ClimateEntityConfig]> = Array.isArray(climate)
-    ? climate.filter(c => typeof c.objectId === 'string').map(c => [c.objectId as string, c])
+  const entries: Array<[string, ClimateEntityConfig | undefined]> = Array.isArray(climate)
+    ? climate.filter(c => typeof c?.objectId === 'string').map(c => [c.objectId as string, c])
     : Object.entries(climate ?? {});
   for (const [climateObjectId, options] of entries) {
-    for (const objectId of options.linked ?? []) {
+    // A hand-edited config.json can hold anything here; only a list of strings counts.
+    const linked: unknown = options?.linked;
+    if (!Array.isArray(linked)) {
+      continue;
+    }
+    for (const objectId of linked) {
+      if (typeof objectId !== 'string') {
+        continue;
+      }
       const id = objectId.trim();
       if (id !== '' && id !== climateObjectId && !owners.has(id)) {
         owners.set(id, climateObjectId);

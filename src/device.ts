@@ -197,36 +197,50 @@ export class ESPHomeDevice implements DeviceRef {
   } {
     const linkedKeys = new Set<number>();
     const byClimate = new Map<Entity, Array<Entity & LinkedEntityInfo>>();
-    const byObjectId = new Map(pass.map(e => [e.objectId, e]));
+    // Object ids are only unique within an entity type (switch.power and
+    // sensor.power can coexist), so each lookup is limited to the types it needs.
+    const climates = new Map<string, Entity>();
+    const linkable = new Map<string, Entity[]>();
+    const otherTypes = new Map<string, string>();
 
     for (const entity of pass) {
-      if (entity.type === 'climate' && entityPassesFilter(entity.objectId, this.entityFilter)) {
-        byClimate.set(entity, []);
+      if (entity.type === 'climate') {
+        if (entityPassesFilter(entity.objectId, this.entityFilter)) {
+          climates.set(entity.objectId, entity);
+          byClimate.set(entity, []);
+        }
+      } else if (entity.type === 'switch' || entity.type === 'button') {
+        linkable.set(entity.objectId, [...(linkable.get(entity.objectId) ?? []), entity]);
+      } else {
+        otherTypes.set(entity.objectId, entity.type);
       }
     }
 
     for (const [objectId, climateObjectId] of resolveLinkedEntities(this.config)) {
-      const climate = byObjectId.get(climateObjectId);
-      if (!climate || climate.type !== 'climate' || !byClimate.has(climate)) {
+      const climate = climates.get(climateObjectId);
+      if (!climate) {
         continue;
       }
-      const entity = byObjectId.get(objectId);
-      if (!entity) {
-        this.warnLink(`linked entity "${objectId}" of climate ${climateObjectId} was not found on the device`);
-        continue;
-      }
-      if (entity.type !== 'switch' && entity.type !== 'button') {
-        this.warnLink(`linked entity "${objectId}" of climate ${climateObjectId} is a ${entity.type}; `
-          + 'only switch and button entities can be linked');
+      const matches = linkable.get(objectId);
+      if (!matches) {
+        const otherType = otherTypes.get(objectId);
+        this.warnLink(otherType === undefined
+          ? `linked entity "${objectId}" of climate ${climateObjectId} was not found on the device`
+          : `linked entity "${objectId}" of climate ${climateObjectId} is a ${otherType}; `
+            + 'only switch and button entities can be linked');
         continue;
       }
       // An entity hidden through the entity filters stays hidden.
       if (!entityPassesFilter(objectId, this.entityFilter)) {
-        this.log.debug(`Linked entity ${entity.type}-${objectId} filtered out.`);
+        this.log.debug(`Linked entity ${objectId} filtered out.`);
         continue;
       }
-      linkedKeys.add(entity.key);
-      byClimate.get(climate)?.push(entity as Entity & LinkedEntityInfo);
+      // A switch and a button may share an object id; both are linked, and their
+      // subtypes ("switch-x" / "button-x") do not clash.
+      for (const entity of matches) {
+        linkedKeys.add(entity.key);
+        byClimate.get(climate)?.push(entity as Entity & LinkedEntityInfo);
+      }
     }
 
     return { linkedKeys, byClimate };
