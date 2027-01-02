@@ -2,7 +2,7 @@ import { ClimateAction, ClimateFanMode, ClimateMode, ClimatePreset, ClimateSwing
 import type { PlatformAccessory, Service } from 'homebridge';
 import { BaseAccessory } from './BaseAccessory.js';
 import type { ESPHomePlatform } from '../platform.js';
-import type { ClimateEntityConfig } from '../config.js';
+import { toStringArray, type ClimateEntityConfig } from '../config.js';
 import type { ClimateCommandOptions } from '../device.js';
 
 export interface ClimateStateData {
@@ -48,6 +48,8 @@ export class ClimateAccessory extends BaseAccessory {
   private readonly service: Service;
   private readonly thermostat: boolean;
   private readonly twoPoint: boolean;
+  private readonly minTemp: number;
+  private readonly maxTemp: number;
   private readonly fan?: Service;
   private readonly presetSwitches: PresetSwitch[] = [];
   private currentMode = 'off';
@@ -89,11 +91,9 @@ export class ClimateAccessory extends BaseAccessory {
       accessory.context['displayName'] as string,
     );
 
-    const temperatureProps = {
-      minValue: traits.visualMinTemperature ?? 16,
-      maxValue: traits.visualMaxTemperature ?? 30,
-      minStep: traits.visualTargetTemperatureStep ?? 0.5,
-    };
+    const temperatureProps = resolveTemperatureProps(traits);
+    this.minTemp = temperatureProps.minValue;
+    this.maxTemp = temperatureProps.maxValue;
 
     if (this.thermostat) {
       this.setupThermostat(temperatureProps);
@@ -271,7 +271,7 @@ export class ClimateAccessory extends BaseAccessory {
 
   private setupPresets(options: ClimateEntityConfig): void {
     const keys: string[] = [];
-    for (const preset of options.presets ?? []) {
+    for (const preset of toStringArray(options.presets)) {
       const key = preset.trim().toLowerCase();
       if (STANDARD_PRESETS.includes(key)) {
         keys.push(key);
@@ -280,7 +280,7 @@ export class ClimateAccessory extends BaseAccessory {
           `expected one of ${STANDARD_PRESETS.join(', ')}. Use customPresets for custom ones.`);
       }
     }
-    for (const preset of options.customPresets ?? []) {
+    for (const preset of toStringArray(options.customPresets)) {
       if (preset.trim() !== '') {
         keys.push(CUSTOM_PREFIX + preset.trim());
       }
@@ -357,7 +357,7 @@ export class ClimateAccessory extends BaseAccessory {
     }
 
     if (currentTemperature !== undefined) {
-      this.service.updateCharacteristic(C.CurrentTemperature, currentTemperature);
+      this.service.updateCharacteristic(C.CurrentTemperature, clamp(currentTemperature, -270, 100));
     }
 
     if (this.fan) {
@@ -398,70 +398,80 @@ export class ClimateAccessory extends BaseAccessory {
       mode === 'off' ? C.Active.INACTIVE : C.Active.ACTIVE,
     );
 
-    const currentStateMap: Record<string, number> = {
-      off: C.CurrentHeaterCoolerState.INACTIVE,
-      idle: C.CurrentHeaterCoolerState.IDLE,
-      heating: C.CurrentHeaterCoolerState.HEATING,
-      cooling: C.CurrentHeaterCoolerState.COOLING,
-      fan: C.CurrentHeaterCoolerState.IDLE,
-    };
+    const currentStateMap = new Map<string, number>([
+      ['off', C.CurrentHeaterCoolerState.INACTIVE],
+      ['idle', C.CurrentHeaterCoolerState.IDLE],
+      ['heating', C.CurrentHeaterCoolerState.HEATING],
+      ['cooling', C.CurrentHeaterCoolerState.COOLING],
+      ['fan', C.CurrentHeaterCoolerState.IDLE],
+    ]);
     this.service.updateCharacteristic(
       C.CurrentHeaterCoolerState,
-      currentStateMap[action] ?? C.CurrentHeaterCoolerState.INACTIVE,
+      currentStateMap.get(action) ?? C.CurrentHeaterCoolerState.INACTIVE,
     );
 
-    const targetStateMap: Record<string, number> = {
-      heat_cool: C.TargetHeaterCoolerState.AUTO,
-      auto: C.TargetHeaterCoolerState.AUTO,
-      heat: C.TargetHeaterCoolerState.HEAT,
-      cool: C.TargetHeaterCoolerState.COOL,
-    };
-    if (mode in targetStateMap) {
-      this.service.updateCharacteristic(C.TargetHeaterCoolerState, targetStateMap[mode]);
+    const targetStateMap = new Map<string, number>([
+      ['heat_cool', C.TargetHeaterCoolerState.AUTO],
+      ['auto', C.TargetHeaterCoolerState.AUTO],
+      ['heat', C.TargetHeaterCoolerState.HEAT],
+      ['cool', C.TargetHeaterCoolerState.COOL],
+    ]);
+    const targetState = targetStateMap.get(mode);
+    if (targetState !== undefined) {
+      this.service.updateCharacteristic(C.TargetHeaterCoolerState, targetState);
     }
 
     const target = normaliseNumber(d.targetTemperature);
     const low = this.twoPoint ? normaliseNumber(d.targetTemperatureLow) : target;
     const high = this.twoPoint ? normaliseNumber(d.targetTemperatureHigh) : target;
     if (high !== undefined) {
-      this.service.updateCharacteristic(C.CoolingThresholdTemperature, high);
+      this.service.updateCharacteristic(C.CoolingThresholdTemperature, clamp(high, this.minTemp, this.maxTemp));
     }
     if (low !== undefined) {
-      this.service.updateCharacteristic(C.HeatingThresholdTemperature, low);
+      this.service.updateCharacteristic(C.HeatingThresholdTemperature, clamp(low, this.minTemp, this.maxTemp));
     }
   }
 
   private updateThermostat(mode: string, action: string, targetTemperature: number | undefined): void {
     const C = this.Characteristic;
 
-    const targetStateMap: Record<string, number> = {
-      off: C.TargetHeatingCoolingState.OFF,
-      heat_cool: C.TargetHeatingCoolingState.AUTO,
-      auto: C.TargetHeatingCoolingState.AUTO,
-      heat: C.TargetHeatingCoolingState.HEAT,
-      cool: C.TargetHeatingCoolingState.COOL,
-    };
+    const targetStateMap = new Map<string, number>([
+      ['off', C.TargetHeatingCoolingState.OFF],
+      ['heat_cool', C.TargetHeatingCoolingState.AUTO],
+      ['auto', C.TargetHeatingCoolingState.AUTO],
+      ['heat', C.TargetHeatingCoolingState.HEAT],
+      ['cool', C.TargetHeatingCoolingState.COOL],
+    ]);
     // fan_only / dry have no Thermostat equivalent: show them as AUTO so the
     // tile still reads as "on".
     this.service.updateCharacteristic(
       C.TargetHeatingCoolingState,
-      targetStateMap[mode] ?? C.TargetHeatingCoolingState.AUTO,
+      targetStateMap.get(mode) ?? C.TargetHeatingCoolingState.AUTO,
     );
 
-    const currentStateMap: Record<string, number> = {
-      heating: C.CurrentHeatingCoolingState.HEAT,
-      cooling: C.CurrentHeatingCoolingState.COOL,
-    };
+    const currentStateMap = new Map<string, number>([
+      ['heating', C.CurrentHeatingCoolingState.HEAT],
+      ['cooling', C.CurrentHeatingCoolingState.COOL],
+    ]);
     this.service.updateCharacteristic(
       C.CurrentHeatingCoolingState,
-      currentStateMap[action] ?? C.CurrentHeatingCoolingState.OFF,
+      currentStateMap.get(action) ?? C.CurrentHeatingCoolingState.OFF,
     );
 
     if (targetTemperature !== undefined) {
-      this.service.updateCharacteristic(C.TargetTemperature, targetTemperature);
+      this.service.updateCharacteristic(C.TargetTemperature, clamp(targetTemperature, this.minTemp, this.maxTemp));
     }
   }
 }
+
+const FAN_MODE_TO_SPEED = new Map<string, number>([
+  ['auto', 0],
+  ['quiet', 33],
+  ['low', 33],
+  ['medium', 66],
+  ['middle', 66],
+  ['high', 100],
+]);
 
 /** HomeKit RotationSpeed (0–100 %) to ESPHome fan mode: 0 = auto, 1–33 = low, 34–66 = medium, 67–100 = high. */
 export function rotationSpeedToFanMode(speed: number): 'auto' | 'low' | 'medium' | 'high' {
@@ -479,15 +489,7 @@ export function rotationSpeedToFanMode(speed: number): 'auto' | 'low' | 'medium'
 
 /** ESPHome fan mode to the HomeKit RotationSpeed shown for it; undefined for modes without a sensible position. */
 export function fanModeToRotationSpeed(fanMode: string): number | undefined {
-  const map: Record<string, number> = {
-    auto: 0,
-    quiet: 33,
-    low: 33,
-    medium: 66,
-    middle: 66,
-    high: 100,
-  };
-  return map[fanMode];
+  return FAN_MODE_TO_SPEED.get(fanMode);
 }
 
 function presetSubtype(key: string): string {
@@ -547,9 +549,38 @@ function normaliseClimateAction(action: number | string | undefined): string {
   return actionMap[action ?? ClimateAction.OFF] ?? 'off';
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function resolveTemperatureProps(traits: ClimateEntityTraits): {
+  minValue: number;
+  maxValue: number;
+  minStep: number;
+} {
+  const rawMin = traits.visualMinTemperature;
+  const rawMax = traits.visualMaxTemperature;
+  const rawStep = traits.visualTargetTemperatureStep;
+  const candidateMin = typeof rawMin === 'number' && Number.isFinite(rawMin)
+    ? clamp(rawMin, -50, 100)
+    : 16;
+  const candidateMax = typeof rawMax === 'number' && Number.isFinite(rawMax)
+    ? clamp(rawMax, -50, 100)
+    : 30;
+  const minValue = candidateMin < candidateMax ? candidateMin : 16;
+  const maxValue = candidateMin < candidateMax ? candidateMax : 30;
+  const minStep = typeof rawStep === 'number'
+    && Number.isFinite(rawStep)
+    && rawStep > 0
+    && rawStep <= (maxValue - minValue)
+    ? rawStep
+    : 0.5;
+  return { minValue, maxValue, minStep };
+}
+
 function normaliseNumber(value: number | string | undefined): number | undefined {
   if (typeof value === 'number') {
-    return value;
+    return Number.isFinite(value) ? value : undefined;
   }
 
   if (typeof value === 'string') {

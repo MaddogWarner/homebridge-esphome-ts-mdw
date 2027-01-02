@@ -66,19 +66,24 @@ export class LightAccessory extends BaseAccessory {
   handleStateUpdate(data: unknown): void {
     const d = data as LightStateData;
 
-    if (d.state !== undefined) {
+    if (typeof d.state === 'boolean') {
       this.service.updateCharacteristic(this.Characteristic.On, d.state);
     }
 
-    if (d.brightness !== undefined) {
-      this.service.updateCharacteristic(this.Characteristic.Brightness, Math.round(d.brightness * 100));
+    if (typeof d.brightness === 'number' && Number.isFinite(d.brightness)) {
+      const clamped = Math.max(0, Math.min(1, d.brightness));
+      this.service.updateCharacteristic(this.Characteristic.Brightness, Math.round(clamped * 100));
     }
 
-    if (d.colorTemperature !== undefined && d.colorTemperature > 0) {
+    if (typeof d.colorTemperature === 'number' && Number.isFinite(d.colorTemperature) && d.colorTemperature > 0) {
       this.service.updateCharacteristic(this.Characteristic.ColorTemperature, clampMired(d.colorTemperature));
     }
 
-    if (d.red !== undefined && d.green !== undefined && d.blue !== undefined) {
+    if (
+      typeof d.red === 'number' && Number.isFinite(d.red)
+      && typeof d.green === 'number' && Number.isFinite(d.green)
+      && typeof d.blue === 'number' && Number.isFinite(d.blue)
+    ) {
       const { h, s } = rgbToHueSaturation(d.red, d.green, d.blue);
       this.service.updateCharacteristic(this.Characteristic.Hue, h);
       this.service.updateCharacteristic(this.Characteristic.Saturation, s);
@@ -155,5 +160,6 @@ function hueSaturationToRgb(h: number, s: number): NonNullable<LightCommandOptio
 }
 
 function normaliseRgbChannel(value: number): number {
-  return value > 1 ? value / 255 : value;
+  const scaled = value > 1 ? value / 255 : value;
+  return Math.max(0, Math.min(1, scaled));
 }

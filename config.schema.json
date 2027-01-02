@@ -22,6 +22,7 @@
         "type": "integer",
         "default": 30,
         "minimum": 5,
+        "maximum": 300,
         "description": "Base interval before reconnection attempt. Doubles on each failure, capped at 5 minutes."
       },
       "devices": {
@@ -43,17 +44,21 @@
               "title": "Port",
               "type": "integer",
               "default": 6053,
+              "minimum": 1,
+              "maximum": 65535,
               "description": "ESPHome native API port (default 6053)."
             },
             "encryptionKey": {
               "title": "Encryption Key (PSK)",
               "type": "string",
+              "format": "password",
               "description": "Base64-encoded 32-byte pre-shared key from ESPHome api.encryption.key. Leave blank for plaintext."
             },
             "password": {
-              "title": "Legacy Password",
+              "title": "Legacy Password (Unsupported)",
               "type": "string",
-              "description": "Legacy ESPHome API password. Currently unsupported by esphome-client 1.3.0; prefer Noise encryption via encryptionKey."
+              "format": "password",
+              "description": "Legacy ESPHome API password is unsupported by esphome-client 2.x; devices with only a password configured will refuse to connect. Use Noise encryption via encryptionKey."
             },
             "name": {
               "title": "Override Name",
