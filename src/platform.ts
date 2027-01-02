@@ -8,16 +8,21 @@ import type {
   Service,
 } from 'homebridge';
 import { ESPHomeDevice, type DeviceRef } from './device.js';
-import { ESPHomeDiscovery } from './discovery.js';
+import { ESPHomeDiscovery, type DiscoveredDevice } from './discovery.js';
 import {
   entityPassesFilter,
+  isSafeDiscoveredHost,
   isStatelessSwitch,
+  isValidPort,
+  normaliseHost,
+  normaliseMacAddress,
   resolveClimateConfig,
+  validateDeviceConfig,
   type DeviceConfig,
   type EntityFilter,
   type ESPHomePlatformConfig,
 } from './config.js';
-import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
+import { MAX_DISCOVERED_DEVICES, PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
 import { createAccessory, type ESPHomeEntityInfo } from './accessories/AccessoryFactory.js';
 import {
   LinkedEntityAccessory,
@@ -34,7 +39,12 @@ export class ESPHomePlatform implements DynamicPlatformPlugin {
 
   private readonly cachedAccessories: PlatformAccessory[] = [];
   private readonly accessoryControllers = new Map<string, BaseAccessory>();
+  // Keyed by normaliseHost(host) so hostname casing, trailing dots, and IPv6
+  // brackets resolve consistently across config, mDNS discovery, and caching.
   private readonly devices = new Map<string, ESPHomeDevice>();
+  private readonly configuredHosts = new Set<string>();
+  private readonly discoveredHosts = new Set<string>();
+  private discoveryCapWarned = false;
   private readonly deviceInfo = new Map<string, { name?: string; esphomeVersion?: string; model?: string; macAddress?: string }>();
   // Live device ref per accessory. Kept here (not in accessory.context) because
   // Homebridge JSON-serialises context to disk and an ESPHomeDevice is circular.
@@ -212,48 +222,98 @@ export class ESPHomePlatform implements DynamicPlatformPlugin {
     host: string,
     info: { name?: string; esphomeVersion?: string; model?: string; macAddress?: string },
   ): void {
-    this.deviceInfo.set(host, info);
+    const key = normaliseHost(host);
+    const validMac = normaliseMacAddress(info.macAddress);
+    this.deviceInfo.set(key, {
+      ...info,
+      macAddress: validMac,
+    });
 
     for (const acc of this.cachedAccessories) {
-      if (acc.context['host'] === host) {
+      const accHost = acc.context['host'];
+      if (typeof accHost === 'string' && normaliseHost(accHost) === key) {
         acc.context['deviceModel'] = info.model ?? 'ESP32';
-        acc.context['deviceMac'] = info.macAddress ?? acc.UUID;
+        acc.context['deviceMac'] = validMac ?? acc.UUID;
         acc.context['firmwareVersion'] = info.esphomeVersion ?? '1.0.0';
       }
     }
   }
 
   private discoverDevices(): void {
-    const configDevices: DeviceConfig[] = this.platformConfig.devices ?? [];
+    const rawDevices: unknown = this.platformConfig.devices;
+    const rawList = Array.isArray(rawDevices) ? rawDevices : [];
+    if (rawDevices !== undefined && !Array.isArray(rawDevices)) {
+      this.log.error('Invalid configuration: "devices" must be an array; skipping configured devices.');
+    }
 
-    for (const deviceConfig of configDevices) {
-      this.connectDevice(deviceConfig);
+    for (const rawEntry of rawList) {
+      const result = validateDeviceConfig(rawEntry);
+      if (!result.ok) {
+        this.log.error(`Skipping invalid device configuration: ${result.reason}`);
+        continue;
+      }
+      this.configuredHosts.add(normaliseHost(result.config.host));
+      this.connectDevice(result.config, false);
     }
 
     if (this.platformConfig.discovery !== false) {
       this.discovery = new ESPHomeDiscovery(this.log);
       this.discovery.start((discovered) => {
-        // A configured device may be listed by IP while mDNS advertises it by
-        // hostname (or vice versa). Match on every identity the discovery
-        // resolved so we don't open a second, keyless connection to it.
-        const identities = [discovered.host, ...discovered.addresses];
-        const alreadyConfigured = configDevices.some(d => identities.includes(d.host));
-        if (alreadyConfigured || this.devices.has(discovered.host)) {
-          return;
-        }
-        this.log.info(`Auto-discovered: ${discovered.name} at ${discovered.host}:${discovered.port}`);
-        this.connectDevice({ host: discovered.host, port: discovered.port, name: discovered.name });
+        this.handleDiscoveredDevice(discovered);
       });
     }
   }
 
-  private connectDevice(config: DeviceConfig): void {
-    if (this.devices.has(config.host)) {
+  /**
+   * Connects an auto-discovered mDNS device if it is not already configured or
+   * active and the discovery cap has not been reached.
+   */
+  handleDiscoveredDevice(discovered: DiscoveredDevice): void {
+    if (!isSafeDiscoveredHost(discovered.host) || !isValidPort(discovered.port)) {
+      this.log.warn(`Ignoring discovered device "${discovered.name}" with unsafe host or invalid port.`);
       return;
     }
 
-    const device = new ESPHomeDevice(this, config, this.log);
-    this.devices.set(config.host, device);
+    // A configured device may be listed by IP while mDNS advertises it by
+    // hostname (or vice versa). Normalise and match every resolved identity
+    // so we do not open a second, keyless connection to it.
+    const hostKey = normaliseHost(discovered.host);
+    const identities = [hostKey, ...discovered.addresses.map(normaliseHost)];
+    const alreadyKnown = identities.some(id => this.configuredHosts.has(id) || this.devices.has(id));
+    if (alreadyKnown) {
+      return;
+    }
+
+    if (this.discoveredHosts.size >= MAX_DISCOVERED_DEVICES) {
+      if (!this.discoveryCapWarned) {
+        this.discoveryCapWarned = true;
+        this.log.warn(
+          `mDNS discovery limit (${MAX_DISCOVERED_DEVICES}) reached; ignoring additional unconfigured devices.`,
+        );
+      }
+      return;
+    }
+
+    this.log.info(`Auto-discovered: ${discovered.name} at ${hostKey}:${discovered.port}`);
+    this.discoveredHosts.add(hostKey);
+    this.connectDevice({ host: hostKey, port: discovered.port, name: discovered.name }, true);
+  }
+
+  private connectDevice(config: DeviceConfig, discovered: boolean): void {
+    const key = normaliseHost(config.host);
+    if (this.devices.has(key)) {
+      return;
+    }
+
+    const device = new ESPHomeDevice(this, config, this.log, undefined, {
+      discovered,
+      onEvict: () => {
+        this.devices.delete(key);
+        this.deviceInfo.delete(key);
+        this.discoveredHosts.delete(key);
+      },
+    });
+    this.devices.set(key, device);
     device.connect();
   }
 
@@ -290,21 +350,28 @@ export class ESPHomePlatform implements DynamicPlatformPlugin {
   }
 
   private accessoryBelongsToDevice(accessory: PlatformAccessory, host: string): boolean {
+    const hostKey = normaliseHost(host);
     const accessoryHost = accessory.context['host'];
-    if (accessoryHost === host) {
+    if (typeof accessoryHost === 'string' && normaliseHost(accessoryHost) === hostKey) {
       return true;
     }
     // Cross-identity orphan: the same physical device previously stored under a
-    // different host string (e.g. mDNS hostname vs configured IP). Match by MAC,
-    // but never reclaim an accessory owned by another currently-active device.
-    if (typeof accessoryHost === 'string' && this.devices.has(accessoryHost)) {
+    // different host string (e.g. mDNS hostname vs configured IP). Only
+    // explicitly configured devices may reclaim cross-host orphans by MAC,
+    // never unauthenticated auto-discovered peers, and never from an active device.
+    const callerDevice = this.devices.get(hostKey);
+    if (callerDevice?.isDiscovered === true) {
       return false;
     }
-    const mac = this.deviceInfo.get(host)?.macAddress;
-    if (mac === undefined) {
+    if (typeof accessoryHost === 'string' && this.devices.has(normaliseHost(accessoryHost))) {
       return false;
     }
-    return accessory.context['deviceMac'] === mac;
+    const mac = normaliseMacAddress(this.deviceInfo.get(hostKey)?.macAddress);
+    const accessoryMac = normaliseMacAddress(accessory.context['deviceMac']);
+    if (mac === undefined || accessoryMac === undefined) {
+      return false;
+    }
+    return accessoryMac === mac;
   }
 
   private updateAccessoryContext(
@@ -321,7 +388,7 @@ export class ESPHomePlatform implements DynamicPlatformPlugin {
     accessory.context['displayName'] = displayName;
     accessory.context['host'] = device.config.host;
 
-    const info = this.deviceInfo.get(device.config.host);
+    const info = this.deviceInfo.get(normaliseHost(device.config.host));
     if (info) {
       accessory.context['deviceModel'] = info.model ?? 'ESP32';
       accessory.context['deviceMac'] = info.macAddress ?? accessory.UUID;

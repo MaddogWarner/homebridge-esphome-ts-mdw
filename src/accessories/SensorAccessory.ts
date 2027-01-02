@@ -30,14 +30,16 @@ export class SensorAccessory extends BaseAccessory {
 
   handleStateUpdate(data: unknown): void {
     const d = data as SensorStateData;
-    if (d.missingState || d.state === undefined) {
+    if (d.missingState || typeof d.state !== 'number' || !Number.isFinite(d.state)) {
       return;
     }
 
     if (this.sensorType === 'temperature') {
-      this.service.updateCharacteristic(this.Characteristic.CurrentTemperature, d.state);
+      const clamped = Math.max(-270, Math.min(100, d.state));
+      this.service.updateCharacteristic(this.Characteristic.CurrentTemperature, clamped);
     } else {
-      this.service.updateCharacteristic(this.Characteristic.CurrentRelativeHumidity, d.state);
+      const clamped = Math.max(0, Math.min(100, d.state));
+      this.service.updateCharacteristic(this.Characteristic.CurrentRelativeHumidity, clamped);
     }
   }
 }
