@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Harden mDNS auto-discovery: validate and normalise discovered hosts and ports (rejecting loopback, metadata, external, and privileged-port targets), cap auto-discovered devices, evict unreachable discovered peers after repeated failed attempts, and guard against unhandled `bonjour-service` / `multicast-dns` errors.
 - Validate `macAddress` values strictly and prevent unauthenticated auto-discovered peers from reclaiming or pruning cached accessories owned by another host.
 - Validate and clamp runtime configuration (`reconnectInterval`, device entries, entity filter arrays, object-form climate config) and guard accessory state/trait handlers against prototype lookups, non-finite numbers, and out-of-range telemetry.
-- Harden GitHub Actions workflows: enforce `npm audit` and pinned Semgrep checks in `security.yml`, separate validation from OIDC publishing and remove unpinned global `npm@latest` in `publish.yml`, add least-privilege `permissions` to `stale.yml`, and set `persist-credentials: false` across workflows.
+- Harden GitHub Actions workflows and Dependabot: pin all GitHub Actions to commit SHAs, add a 7-day Dependabot cooldown, enforce `npm audit` and pinned Semgrep checks in `security.yml`, separate validation from OIDC publishing and remove unpinned global `npm@latest` in `publish.yml`, add least-privilege `permissions` to `stale.yml`, and set `persist-credentials: false` across workflows.
 
 ## [1.4.0] - 2026-12-01
 
